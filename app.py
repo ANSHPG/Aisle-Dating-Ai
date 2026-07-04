@@ -3,7 +3,7 @@ AISLE — an AI date-planning concierge
 Single-file Streamlit UI wired to a LangChain tool-calling agent.
 
 Run with:  streamlit run app.py
-Needs a .env with: OPENAI_API_KEY, TAVILY_API_KEY, OPENWEATHER_API_KEY
+Needs a .env with: OPENAI_API_KEY, TAVILY_API_KEY
 """
 
 import os
@@ -355,6 +355,19 @@ a.rec-top-card, a.rec-card{ text-decoration: none; color: inherit; }
   color: var(--ink);
   line-height: 1.5;
 }
+
+/* ---------- Mobile fixes ---------- */
+@media (max-width: 640px){
+  .block-container{ padding-left: 0.7rem; padding-right: 0.7rem; padding-top: 1.2rem; }
+  .bubble{ max-width: 92%; font-size: 0.92rem; padding: 0.75rem 0.95rem; }
+  .assistant-extra{ max-width: 92%; }
+  .msg-row.assistant > div{ max-width: 92%; }
+  .msg-row.user > div{ max-width: 92%; }
+  .hero-title{ font-size: 2.0rem; }
+  .hero-sub{ max-width: 100%; }
+  .rec-grid{ grid-template-columns: 1fr; }
+  .plan-card{ padding: 0.9rem 1rem; }
+}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -362,7 +375,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 # One-time bridge that lets any ".copy-btn" in the app copy its `data-copy`
 # attribute to the clipboard. Delegated on the parent document so it keeps
 # working across reruns without needing a JS framework.
-st.iframe(
+st.components.v1.html(
     """
     <script>
     (function() {
@@ -391,12 +404,12 @@ st.iframe(
     })();
     </script>
     """,
-    height=1,
+    height=0,
 )
 
 
 # ────────────────────────────────────────────────────────────────────────────
-# BACKEND — tools, prompts, agent wiring (from the provided logic)
+# BACKEND — tools, prompts, agent wiring
 # ────────────────────────────────────────────────────────────────────────────
 
 OPENAI_KEY = os.getenv("OPENAI_API_KEY")
@@ -482,36 +495,6 @@ def get_coordinates(city: str):
     if not data:
         return None
     return {"lat": data[0]["lat"], "lon": data[0]["lon"]}
-
-
-def get_ip_city():
-    """Resolve an approximate city from the network's public IP address.
-
-    Browser-side navigator.geolocation doesn't work reliably from inside
-    Streamlit's sandboxed iframes (the permissions-policy for geolocation
-    isn't delegated to them, so the request hangs instead of resolving).
-    IP-based lookup needs no browser permission prompt at all, so it's the
-    reliable option here. It's approximate (city-level, tied to your ISP's
-    network, not GPS-precise).
-    """
-    try:
-        r = requests.get("https://ipapi.co/json/", timeout=6)
-        if r.status_code == 200:
-            data = r.json()
-            city = data.get("city")
-            if city:
-                return city
-    except Exception:
-        pass
-    try:
-        r = requests.get("http://ip-api.com/json/", timeout=6)
-        if r.status_code == 200:
-            data = r.json()
-            if data.get("status") == "success" and data.get("city"):
-                return data.get("city")
-    except Exception:
-        pass
-    return None
 
 
 def mentions_restaurant_intent(text: str) -> bool:
@@ -707,9 +690,24 @@ def init_state():
         st.session_state.awaiting_location = False
     if "pending_user_text" not in st.session_state:
         st.session_state.pending_user_text = ""
+    if "needs_intent_check" not in st.session_state:
+        st.session_state.needs_intent_check = False
 
 
 init_state()
+
+# Pick up a browser-geolocated city delivered via query param (see the
+# geolocation script below). This runs from the CLIENT's browser, so on
+# Streamlit Cloud it resolves to the user's real city instead of the
+# server's datacenter IP.
+if "geo_city" in st.query_params and not st.session_state.location_saved:
+    _detected_city = st.query_params.get("geo_city")
+    try:
+        st.query_params.clear()
+    except Exception:
+        pass
+    if _detected_city:
+        st.session_state.awaiting_location = False
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -829,9 +827,21 @@ def execute_tool_call(tool_call, approved: bool):
 
 
 def submit_user_message(text: str):
-    """Route the message either straight to the agent, or through a one-time
-    location request when it's about restaurants/food and no city is known yet."""
+    """Step 1 of 2: only record the user's message and flag it for intent
+    checking on the NEXT script pass. Deliberately does no LLM/network work
+    here so the very next rerun paints the user's bubble on screen
+    immediately, before anything slower happens."""
     st.session_state.chat_log.append({"role": "user", "content": text})
+    st.session_state.pending_user_text = text
+    st.session_state.needs_intent_check = True
+
+
+def process_pending_intent():
+    """Step 2 of 2: runs on the rerun AFTER the user's bubble is already
+    drawn. Does the (cheap-ish, but LLM-backed) restaurant/city intent check,
+    then either asks for location or kicks off the agent."""
+    text = st.session_state.pending_user_text
+    st.session_state.needs_intent_check = False
 
     needs_location = False
     if mentions_restaurant_intent(text):
@@ -846,46 +856,89 @@ def submit_user_message(text: str):
 
     if needs_location:
         st.session_state.awaiting_location = True
-        st.session_state.pending_user_text = text
         return
 
     st.session_state.messages.append(HumanMessage(content=text))
     st.session_state.hops = 0
     st.session_state.thinking = True
     st.session_state.need_agent_step = True
+    st.session_state.pending_user_text = ""
 
 
 def resume_after_location(city):
-    """Called once a city has been resolved from device location."""
+    """Called once a city has been resolved from the browser's geolocation."""
     pending = st.session_state.pop("pending_user_text", "")
     st.session_state.dossier["city"] = city
     st.session_state.location_saved = True
     note_text = (
         f"{pending}\n\n(System note: the user's current city was detected as {city} "
-        f"via device location. Use this as the city for this request — do not ask for "
+        f"via their device location. Use this as the city for this request — do not ask for "
         f"the city again unless the user names a different one later.)"
     )
     st.session_state.messages.append(HumanMessage(content=note_text))
     st.session_state.hops = 0
     st.session_state.thinking = True
     st.session_state.need_agent_step = True
+    st.session_state.awaiting_location = False
 
 
 def reset_session():
     for key in [
         "messages", "chat_log", "pending_calls", "need_agent_step", "dossier",
         "hops", "thinking", "location_saved", "awaiting_location", "pending_user_text",
+        "needs_intent_check",
     ]:
         if key in st.session_state:
             del st.session_state[key]
     init_state()
 
 
-# NOTE: the actual agent call is deliberately made further down, AFTER the
-# chat log (including the user's just-sent message) has already been rendered.
-# Streamlit streams each element to the browser as soon as it's drawn, so
-# rendering the user's bubble first means it appears instantly, instead of
-# only showing up once the (slower) LLM/tool response is ready.
+# ────────────────────────────────────────────────────────────────────────────
+# BROWSER GEOLOCATION (client-side — never touches the server's IP)
+# ────────────────────────────────────────────────────────────────────────────
+
+def render_geolocation_script():
+    """Injects a JS helper that, when triggered, asks the BROWSER for GPS/
+    network location, reverse-geocodes it client-side, and hands the
+    resulting city back to Streamlit via a query param + reload. This runs
+    on the visitor's device, so it works correctly even when the app is
+    deployed on Streamlit Cloud (server IP is irrelevant here)."""
+    st.components.v1.html(
+        """
+        <script>
+        function aisleRequestLocation() {
+            const statusEl = window.parent.document.getElementById('aisle-geo-status');
+            if (statusEl) statusEl.innerText = 'Locating…';
+            if (!navigator.geolocation) {
+                if (statusEl) statusEl.innerText = 'Geolocation not supported by this browser.';
+                return;
+            }
+            navigator.geolocation.getCurrentPosition(function(pos) {
+                const lat = pos.coords.latitude, lon = pos.coords.longitude;
+                fetch(`https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lon}&localityLanguage=en`)
+                    .then(r => r.json())
+                    .then(data => {
+                        const city = data.city || data.locality || data.principalSubdivision || '';
+                        if (!city) {
+                            if (statusEl) statusEl.innerText = 'Could not resolve a city name — please type it instead.';
+                            return;
+                        }
+                        const url = new URL(window.parent.location.href);
+                        url.searchParams.set('geo_city', city);
+                        window.parent.location.href = url.toString();
+                    })
+                    .catch(() => {
+                        if (statusEl) statusEl.innerText = 'Lookup failed — please type your city instead.';
+                    });
+            }, function(err) {
+                if (statusEl) statusEl.innerText = 'Location permission denied — please type your city instead.';
+            }, { timeout: 10000 });
+        }
+        window.parent.aisleRequestLocation = aisleRequestLocation;
+        </script>
+        """,
+        height=0,
+    )
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -1207,37 +1260,42 @@ for idx, entry in enumerate(st.session_state.chat_log):
     else:
         render_assistant_entry(entry, idx)
 
+# Handle a freshly-arrived browser-geolocated city (query param) now that the
+# chat log above has already been drawn.
+if "geo_city" in st.query_params:
+    _detected_city = st.query_params.get("geo_city")
+    try:
+        st.query_params.clear()
+    except Exception:
+        pass
+    if _detected_city:
+        resume_after_location(_detected_city)
+        st.rerun()
+
 # Location-request card (fires once per session, only for restaurant/food asks with no known city)
 if st.session_state.awaiting_location:
+    render_geolocation_script()
     st.markdown(
         '''<div class="approval-card">
               <div class="approval-eyebrow">One quick thing</div>
               <div class="approval-title">Aisle would like your location</div>
-              <div class="approval-args">To recommend nearby restaurants, Aisle needs to know your city.
-              Use your network location, or just type your city in the chat box below.</div>
+              <div class="approval-args">To recommend nearby restaurants, share your device
+              location, or just type your city in the chat box below.</div>
+              <div id="aisle-geo-status" class="approval-args" style="margin-top:0.5rem;color:var(--gold);"></div>
             </div>''',
         unsafe_allow_html=True,
     )
     loc_c1, loc_c2 = st.columns([1, 3])
     with loc_c1:
-        if st.button("✦ Use my location", key="aisle_geo_btn", use_container_width=True):
-            with st.spinner("Locating…"):
-                detected_city = get_ip_city()
-            st.session_state.awaiting_location = False
-            if detected_city:
-                resume_after_location(detected_city)
-            else:
-                st.session_state.pending_user_text = ""
-                st.session_state.chat_log.append({
-                    "role": "assistant",
-                    "content": "I couldn't detect your location automatically — mind typing your city instead?",
-                    "structured": None,
-                })
-            st.rerun()
+        st.markdown(
+            '<button class="copy-btn" style="padding:0.5rem 1rem;font-size:0.78rem;" '
+            'onclick="window.parent.aisleRequestLocation()">✦ Use my location</button>',
+            unsafe_allow_html=True,
+        )
     with loc_c2:
         st.markdown(
-            '<div class="dossier-sub" style="padding-top:0.55rem;">Uses your network\'s approximate '
-            'city — not exact GPS.</div>',
+            '<div class="dossier-sub" style="padding-top:0.55rem;">Uses your browser\'s '
+            'GPS/network location — asks for permission first.</div>',
             unsafe_allow_html=True,
         )
 
@@ -1263,9 +1321,17 @@ if st.session_state.pending_calls:
             execute_tool_call(call, approved=False)
             st.rerun()
 
+elif st.session_state.needs_intent_check:
+    # The user's bubble is already drawn above. Only now do we run the
+    # (LLM-backed) intent check, on its own script pass, so the bubble never
+    # waits behind it.
+    process_pending_intent()
+    st.rerun()
+
 elif st.session_state.need_agent_step:
-    # The user's message (and this indicator) are already drawn on screen at
-    # this point — only now do we make the actual, slower LLM/tool call.
+    # The user's message (and the "thinking" indicator below) are already
+    # drawn on screen at this point — only now do we make the actual,
+    # slower LLM/tool call.
     st.markdown(
         '<div class="dossier-sub" style="font-family:\'JetBrains Mono\',monospace;">'
         '· · · Aisle is thinking</div>',
